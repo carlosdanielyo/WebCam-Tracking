@@ -11,7 +11,7 @@ Gestos:
 e as partículas se espalham pela interface.
 2- Faça o sinal de Rock in Roll e as partículas mimetizaram o gesto se 
 agrupando ao redor da forma se sua mão. 
-3- Toque o dedo anelar com o polegar e as partículas mimetizaram o formato de
+3- Toque o dedo mindinho com o polegar e as partículas mimetizaram o formato de
 sua mão constantemente, faça o gesto novamente e a mimetização ira parar.
 4-Faça um gesto de arma com a mão e as partículas iram se agrupar mimetizando 
 o formato da arma, abaixe o polegar e um disparo será efetuado.
