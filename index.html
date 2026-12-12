@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+ <meta charset="UTF-8">
+ <meta name="viewport" content="width=device-width, initial-scale=1">
+ <title>Use a mão direita :D</title>
+ <style>
+ * { box-sizing: border-box; }
+ html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+ canvas { display: block; width: 100%; height: 100%; }
+ video { display: none; }
+ #erro {
+ position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+ width: min(90%, 420px); color: #e8ecf1;
+ font: 16px system-ui, sans-serif; text-align: center;
+ }
+ #erro:empty { display: none; }
+ #erro button { display: block; margin: 14px auto 0; padding: 10px 18px; cursor: pointer; }
+ </style>
+</head>
+<body>
+ <canvas id="tela"></canvas>
+ <video id="video" playsinline muted></video>
+ <div id="erro" role="alert"></div>
+
+ <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+ <script>
+ (() => {
+ const tela = document.getElementById('tela');
+ const ctx = tela.getContext('2d');
+ const video = document.getElementById('video');
+ const erro = document.getElementById('erro');
+ const espelho = document.createElement('canvas');
+ const ectx = espelho.getContext('2d');
+
+ // Ajuste estes valores para mudar o enxame.
+ const QUANTIDADE = 900;
+ // Matiz inicial: azul. As novas cores sempre têm brilho suficiente.
+ let matiz = 196;
+ let matizAlvo = 196;
+ const TEMPO_PERDIDO = 500;
+
+ let largura, altura, hands, stream;
+ let rodando = false;
+ let iniciando = false;
+ let ultimaDeteccao = 0;
+ let opacidade = 0;
+ let expansao = 0;
+ let alvoExpansao = 0;
+ let misturaRock = 0;
+ let alvoRock = 0;
+ let modoMimetizar = false;
+ let pincaTravada = false;
+ let pincaCandidata = null;
+ let desdePinca = 0;
+ let inicioEstalo = null;
+ let estaloTravado = false;
+ let ultimoEstalo = -Infinity;
+ let armaAtiva = false;
+ let inicioArma = null;
+ let fimArma = null;
+ let dedaoArmado = false;
+ let picoDedao = null;
+ let menorDedao = null;
+ let ultimoDisparo = -Infinity;
+ let impactoAte = 0;
+ const balas = [];
+ let gestoAtual = 'fechada';
+ let gestoCandidato = '';
+ let desdeCandidato = 0;
+ const mao = { x: 0, y: 0, alvoX: 0, alvoY: 0, inicializada: false, pontos: null, alvoPontos: null };
+
+ function ajustarTela() {
+ largura = window.innerWidth;
+ altura = window.innerHeight;
+ // Limitar o pixel ratio ajuda a manter a animação leve em telas densas.
+ const dpr = Math.min(window.devicePixelRatio || 1, 2);
+ tela.width = Math.round(largura * dpr);
+ tela.height = Math.round(altura * dpr);
+ ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+ }
+ window.addEventListener('resize', ajustarTela);
+ ajustarTela();
+
+ function criarAmostra() {
+ const sorteio = Math.random();
+ if (sorteio < 0.46) {
+ const triangulos = [[0, 5, 17], [5, 9, 13], [5, 13, 17]];
+ const a = Math.sqrt(Math.random()), b = Math.random();
+ return { tipo: 'palma', vertices: triangulos[Math.floor(Math.random() * 3)], u: 1 - a, v: a * (1 - b), w: a * b };
+ }
+ const dedo = sorteio < 0.568 ? [5, 6, 7, 8]
+ : sorteio < 0.676 ? [9, 10, 11, 12]
+ : sorteio < 0.784 ? [13, 14, 15, 16]
+ : sorteio < 0.892 ? [17, 18, 19, 20] : [1, 2, 3, 4];
+ const segmento = Math.floor(Math.random() * 3);
+ return { tipo: 'dedo', a: dedo[segmento], b: dedo[segmento + 1], t: Math.random(), lateral: Math.random() + Math.random() - 1 };
+ }
+
+ const particulas = Array.from({ length: QUANTIDADE }, () => ({
+ x: Math.random() * largura,
+ y: Math.random() * altura,
+ vx: 0, vy: 0,
+ espalharX: Math.random(),
+ espalharY: Math.random(),
+ angulo: Math.random() * Math.PI * 2,
+ raio: Math.sqrt(Math.random()),
+ fase: Math.random() * Math.PI * 2,
+ velocidade: 0.65 + Math.random() * 0.7,
+ tamanho: 0.55 + Math.random() * 1.05,
+ brilho: 0.75 + Math.random() * 0.25,
+ amostra: criarAmostra()
+ }));
+
+ function distancia(a, b) {
+ return Math.hypot(a.x - b.x, a.y - b.y);
+ }
+
+ function receberResultado(res) {
+ const maos = res.multiHandLandmarks || [];
+ const lados = res.multiHandedness || [];
+ // Como a imagem enviada ao MediaPipe já foi espelhada, "Right" é a mão direita da pessoa.
+ const indice = lados.findIndex((lado, i) => lado && lado.label === 'Right' && maos[i]);
+ if (indice < 0) {
+ // Não conta uma pinça se a mão desaparecer no meio do gesto.
+ pincaCandidata = null;
+ desdePinca = 0;
+ inicioEstalo = null;
+ inicioArma = fimArma = null;
+ picoDedao = menorDedao = null;
+ armaAtiva = false;
+ dedaoArmado = false;
+ return;
+ }
+ const p = maos[indice];
+ const agora = performance.now();
+ ultimaDeteccao = agora;
+
+ // Centro da palma, em coordenadas espelhadas de tela.
+ const ids = [0, 5, 9, 13, 17];
+ mao.alvoX = ids.reduce((s, i) => s + p[i].x, 0) / ids.length * largura;
+ mao.alvoY = ids.reduce((s, i) => s + p[i].y, 0) / ids.length * altura;
+ mao.alvoPontos = p.map(q => ({ x: q.x, y: q.y }));
+ if (!mao.pontos) mao.pontos = mao.alvoPontos.map(q => ({ ...q }));
+ if (!mao.inicializada) {
+ mao.x = mao.alvoX;
+ mao.y = mao.alvoY;
+ mao.inicializada = true;
+ }
+
+ // Arma: o disparo usa a pequena queda relativa do polegar,
+ // não uma altura fixa. Os valores são proporcionais à palma.
+ const dedosArma = [[8, 5], [12, 9], [16, 13], [20, 17]];
+ const razoesArma = dedosArma.map(([ponta, base]) =>
+ distancia(p[ponta], p[0]) / Math.max(distancia(p[base], p[0]), 0.001)
+ );
+ const formatoArma = razoesArma[0] > 1.32 &&
+ razoesArma[1] < 1.38 && razoesArma[2] < 1.38 && razoesArma[3] < 1.38;
+ const eixoX = p[9].x - p[0].x, eixoY = p[9].y - p[0].y;
+ const eixo2 = Math.max(eixoX * eixoX + eixoY * eixoY, 0.000001);
+ const alturaDedao = ((p[4].x - p[2].x) * eixoX + (p[4].y - p[2].y) * eixoY) / eixo2;
+ const SENSIBILIDADE_DISPARO = 0.045;
+
+ if (!armaAtiva) {
+ if (formatoArma && alturaDedao > 0.06) {
+ if (inicioArma === null) {
+ inicioArma = agora;
+ picoDedao = alturaDedao;
+ }
+ picoDedao = Math.max(picoDedao, alturaDedao);
+ if (agora - inicioArma >= 100) {
+ armaAtiva = true;
+ dedaoArmado = true;
+ fimArma = null;
+ }
+ } else {
+ inicioArma = null;
+ picoDedao = null;
+ }
+ } else if (!formatoArma) {
+ if (fimArma === null) fimArma = agora;
+ if (agora - fimArma >= 180) {
+ armaAtiva = false;
+ dedaoArmado = false;
+ inicioArma = fimArma = null;
+ picoDedao = menorDedao = null;
+ }
+ } else {
+ fimArma = null;
+ }
+
+ if (armaAtiva && formatoArma) {
+ if (dedaoArmado) {
+ picoDedao = Math.max(picoDedao, alturaDedao);
+ if (picoDedao - alturaDedao >= SENSIBILIDADE_DISPARO && agora - ultimoDisparo > 200) {
+ disparar(p, agora);
+ ultimoDisparo = agora;
+ dedaoArmado = false;
+ menorDedao = alturaDedao;
+ }
+ } else {
+ menorDedao = Math.min(menorDedao, alturaDedao);
+ if (alturaDedao - menorDedao >= SENSIBILIDADE_DISPARO) {
+ dedaoArmado = true;
+ picoDedao = alturaDedao;
+ }
+ }
+ }
+ if (armaAtiva) {
+ inicioEstalo = null;
+ estaloTravado = true;
+ pincaCandidata = null;
+ pincaTravada = true;
+ alvoRock = 1;
+ return;
+ }
+
+ // Mindinho + polegar alterna o modo de imitação.
+ // Solte os dedos antes de repetir o gesto.
+ const palma = Math.max(distancia(p[0], p[9]), 0.001);
+ const dPolegar = distancia(p[20], p[4]) / palma;
+ if (pincaTravada) {
+ if (dPolegar > 0.55) pincaTravada = false;
+ } else {
+ const novaPinca = dPolegar < 0.35 ? 'alternar' : null;
+ if (novaPinca !== pincaCandidata) {
+ pincaCandidata = novaPinca;
+ desdePinca = agora;
+ }
+ if (novaPinca && agora - desdePinca >= 120) {
+ modoMimetizar = !modoMimetizar;
+ pincaTravada = true;
+ pincaCandidata = null;
+ }
+ }
+
+ // Estalo visual: polegar encosta no médio e se afasta rapidamente.
+ // Não usa o microfone; o gesto é identificado apenas pela câmera.
+ const dMedio = distancia(p[4], p[12]) / palma;
+ if (dPolegar < 0.55) {
+ // Evita confundir o comando de imitar a mão com o estalo.
+ inicioEstalo = null;
+ estaloTravado = true;
+ } else if (estaloTravado) {
+ if (dMedio > 0.55) estaloTravado = false;
+ } else if (inicioEstalo === null) {
+ if (dMedio < 0.35 && agora - ultimoEstalo > 300) inicioEstalo = agora;
+ } else if (dMedio > 0.55) {
+ if (agora - inicioEstalo <= 600) {
+ // Distância mínima de 45 graus da cor anterior; nunca preto.
+ matizAlvo = (matizAlvo + 45 + Math.random() * 270) % 360;
+ ultimoEstalo = agora;
+ }
+ inicioEstalo = null;
+ } else if (agora - inicioEstalo > 600) {
+ inicioEstalo = null;
+ estaloTravado = true;
+ }
+
+ // Compara a distância das pontas e das bases dos dedos ao pulso.
+ const dedos = [[8, 5], [12, 9], [16, 13], [20, 17]];
+ const razoes = dedos.map(([ponta, base]) =>
+ distancia(p[ponta], p[0]) / Math.max(distancia(p[base], p[0]), 0.001)
+ );
+ const esticados = razoes.filter(r => r > 1.45).length;
+ const curvados = razoes.filter(r => r < 1.25).length;
+ // Indicador e mindinho esticados; médio e anelar dobrados.
+ const rock = razoes[0] > 1.4 && razoes[3] > 1.4 && razoes[1] < 1.3 && razoes[2] < 1.3;
+ const candidato = rock ? 'rock' : esticados >= 3 ? 'aberta' : curvados >= 3 ? 'fechada' : gestoAtual;
+ if (candidato !== gestoCandidato) {
+ gestoCandidato = candidato;
+ desdeCandidato = agora;
+ }
+ if (agora - desdeCandidato > 120) {
+ gestoAtual = candidato;
+ alvoExpansao = candidato === 'aberta' ? 1 : 0;
+ }
+ // O modo persistente tem prioridade sobre qualquer outro gesto.
+ alvoRock = modoMimetizar || gestoAtual === 'rock' ? 1 : 0;
+ }
+
+ // O projétil nasce na ponta e segue a direção do indicador.
+ function disparar(p, agora) {
+ let dx = (p[8].x - p[7].x) * largura;
+ let dy = (p[8].y - p[7].y) * altura;
+ let tamanho = Math.hypot(dx, dy);
+ if (tamanho < 0.001) {
+ dx = (p[8].x - p[5].x) * largura;
+ dy = (p[8].y - p[5].y) * altura;
+ tamanho = Math.hypot(dx, dy) || 1;
+ }
+ dx /= tamanho; dy /= tamanho;
+ const velocidade = Math.max(650, Math.min(1300, largura * 0.9));
+ balas.push({
+ x: Math.max(5, Math.min(largura - 5, p[8].x * largura + dx * 10)),
+ y: Math.max(5, Math.min(altura - 5, p[8].y * altura + dy * 10)),
+ vx: dx * velocidade, vy: dy * velocidade,
+ velocidade, ricochetes: 0, criada: agora
+ });
+ if (balas.length > 20) balas.shift();
+ }
+
+ // Testa o segmento percorrido pela bala contra a palma e os dedos.
+ function distanciaAoSegmento(px, py, ax, ay, bx, by) {
+ const dx = bx - ax, dy = by - ay;
+ const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy || 1)));
+ return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+ }
+ function acertouMao(ax, ay, bx, by) {
+ if (!mao.pontos) return false;
+ const pts = mao.pontos;
+ const palma = Math.hypot((pts[9].x - pts[0].x) * largura, (pts[9].y - pts[0].y) * altura);
+ if (distanciaAoSegmento(mao.x, mao.y, ax, ay, bx, by) < Math.max(10, palma * 0.55)) return true;
+ return pts.some(q => distanciaAoSegmento(q.x * largura, q.y * altura, ax, ay, bx, by) < Math.max(7, palma * 0.15));
+ }
+
+ function atualizarBalas(dt, agora, detectada) {
+ const passos = Math.max(1, Math.ceil(dt / (1 / 120)));
+ const h = dt / passos;
+ for (let i = balas.length - 1; i >= 0; i--) {
+ const b = balas[i];
+ let atingiu = false;
+ for (let j = 0; j < passos; j++) {
+ // Após alguns ricochetes, a bala curva suavemente em direção à mão.
+ if (b.ricochetes >= 3 && detectada) {
+ const dx = mao.x - b.x, dy = mao.y - b.y;
+ const d = Math.hypot(dx, dy) || 1;
+ const k = 1 - Math.exp(-1.6 * h);
+ b.vx += (dx / d * b.velocidade - b.vx) * k;
+ b.vy += (dy / d * b.velocidade - b.vy) * k;
+ const v = Math.hypot(b.vx, b.vy) || 1;
+ b.vx = b.vx / v * b.velocidade;
+ b.vy = b.vy / v * b.velocidade;
+ }
+ const ax = b.x, ay = b.y;
+ b.x += b.vx * h; b.y += b.vy * h;
+ if (detectada && b.ricochetes > 0 && agora - b.criada > 250 && acertouMao(ax, ay, b.x, b.y)) {
+ impactoAte = agora + 5000;
+ atingiu = true;
+ break;
+ }
+ const borda = 4;
+ if (b.x < borda || b.x > largura - borda) {
+ b.x = Math.max(borda, Math.min(largura - borda, b.x));
+ b.vx *= -1; b.ricochetes++;
+ }
+ if (b.y < borda || b.y > altura - borda) {
+ b.y = Math.max(borda, Math.min(altura - borda, b.y));
+ b.vy *= -1; b.ricochetes++;
+ }
+ }
+ if (atingiu) { balas.splice(i, 1); continue; }
+ ctx.save();
+ ctx.shadowColor = '#ffffff'; ctx.shadowBlur = 18;
+ ctx.fillStyle = '#ffffff';
+ ctx.beginPath(); ctx.arc(b.x, b.y, 4, 0, Math.PI * 2); ctx.fill();
+ ctx.restore();
+ }
+ }
+
+ // As partículas seguem os pontos da mão, inclusive sua inclinação na tela.
+ function alvoDaMao(amostra) {
+ const pontos = mao.pontos;
+ if (amostra.tipo === 'palma') {
+ const [a, b, c] = amostra.vertices.map(i => pontos[i]);
+ return {
+ x: (a.x * amostra.u + b.x * amostra.v + c.x * amostra.w) * largura,
+ y: (a.y * amostra.u + b.y * amostra.v + c.y * amostra.w) * altura
+ };
+ }
+ const a = pontos[amostra.a], b = pontos[amostra.b];
+ const dx = (b.x - a.x) * largura, dy = (b.y - a.y) * altura;
+ const comprimento = Math.hypot(dx, dy) || 1;
+ const palmaX = (pontos[9].x - pontos[0].x) * largura;
+ const palmaY = (pontos[9].y - pontos[0].y) * altura;
+ const espessura = Math.hypot(palmaX, palmaY) * 0.10 * amostra.lateral;
+ return {
+ x: a.x * largura + dx * amostra.t - dy / comprimento * espessura,
+ y: a.y * altura + dy * amostra.t + dx / comprimento * espessura
+ };
+ }
+
+ let ultimoQuadro = performance.now();
+ function animar(agora) {
+ requestAnimationFrame(animar);
+ const dt = Math.min((agora - ultimoQuadro) / 1000, 0.04);
+ ultimoQuadro = agora;
+ const detectada = mao.inicializada && agora - ultimaDeteccao < TEMPO_PERDIDO;
+ const suavizar = (atual, alvo, velocidade) =>
+ atual + (alvo - atual) * (1 - Math.exp(-velocidade * dt));
+ opacidade = suavizar(opacidade, detectada ? 1 : 0, detectada ? 4 : 3);
+ expansao = suavizar(expansao, alvoExpansao, 1.4);
+ const impacto = Math.max(0, (impactoAte - agora) / 1000);
+ const alvoForma = armaAtiva || impacto > 0 ? 1 : alvoRock;
+ misturaRock = suavizar(misturaRock, alvoForma, 2.8);
+ // Interpola pelo caminho mais curto no círculo de cores.
+ const diferencaMatiz = ((matizAlvo - matiz + 540) % 360) - 180;
+ matiz = (matiz + diferencaMatiz * (1 - Math.exp(-5 * dt)) + 360) % 360;
+ mao.x = suavizar(mao.x, mao.alvoX, 9);
+ mao.y = suavizar(mao.y, mao.alvoY, 9);
+ if (mao.pontos && mao.alvoPontos) {
+ mao.pontos.forEach((q, i) => {
+ q.x = suavizar(q.x, mao.alvoPontos[i].x, 12);
+ q.y = suavizar(q.y, mao.alvoPontos[i].y, 12);
+ });
+ }
+ ctx.clearRect(0, 0, largura, altura);
+ atualizarBalas(dt, agora, detectada);
+ if (opacidade < 0.005) return;
+
+ const tempo = agora / 1000;
+ const raioEnxame = Math.min(largura, altura) * 0.13;
+ const intensidadeImpacto = Math.min(1, impacto);
+ const tempoImpacto = 5 - impacto;
+ const pulso = impacto > 0 ? Math.sin(tempoImpacto * Math.PI * 3) * 0.10 * Math.min(1, impacto / 2) : 0;
+ const caminhoVermelho = ((0 - matiz + 540) % 360) - 180;
+ const corVisivel = (matiz + caminhoVermelho * intensidadeImpacto + 360) % 360;
+ for (const p of particulas) {
+ // A nuvem fechada gira e oscila levemente em torno da mão.
+ const ang = p.angulo + tempo * 0.22 * p.velocidade;
+ const fechadoX = mao.x + Math.cos(ang) * p.raio * raioEnxame;
+ const fechadoY = mao.y + Math.sin(ang) * p.raio * raioEnxame;
+ // Com a mão aberta, cada partícula tem seu próprio lugar na tela.
+ const abertoX = p.espalharX * largura + (mao.x - largura / 2) * 0.12;
+ const abertoY = p.espalharY * altura + (mao.y - altura / 2) * 0.12;
+ const flutuarX = Math.sin(tempo * p.velocidade + p.fase) * 8;
+ const flutuarY = Math.cos(tempo * p.velocidade * 0.8 + p.fase) * 8;
+ const normalX = fechadoX + (abertoX - fechadoX) * expansao;
+ const normalY = fechadoY + (abertoY - fechadoY) * expansao;
+ const rock = mao.pontos ? alvoDaMao(p.amostra) : { x: normalX, y: normalY };
+ const alvoX = normalX + (rock.x - normalX) * misturaRock + flutuarX * (1 - misturaRock * 0.7);
+ const alvoY = normalY + (rock.y - normalY) * misturaRock + flutuarY * (1 - misturaRock * 0.7);
+
+ // Mola amortecida: seguem seus alvos sem teletransporte.
+ const forca = 13 * p.velocidade;
+ p.vx += (alvoX - p.x) * forca * dt;
+ p.vy += (alvoY - p.y) * forca * dt;
+ const atrito = Math.exp(-5.5 * dt);
+ p.vx *= atrito;
+ p.vy *= atrito;
+ p.x += p.vx * dt;
+ p.y += p.vy * dt;
+
+ ctx.fillStyle = `hsla(${corVisivel}, 100%, ${75 - 15 * intensidadeImpacto}%, ${p.brilho * opacidade})`;
+ ctx.beginPath();
+ ctx.arc(mao.x + (p.x - mao.x) * (1 + pulso), mao.y + (p.y - mao.y) * (1 + pulso), p.tamanho * (1 + pulso), 0, Math.PI * 2);
+ ctx.fill();
+ }
+ }
+ requestAnimationFrame(animar);
+
+ function mostrarErro(mensagem) {
+ erro.textContent = mensagem;
+ const botao = document.createElement('button');
+ botao.textContent = 'Tentar novamente';
+ botao.addEventListener('click', iniciar, { once: true });
+ erro.appendChild(botao);
+ }
+
+ async function capturar() {
+ if (!rodando) return;
+ if (video.readyState >= 2) {
+ ectx.save();
+ ectx.scale(-1, 1);
+ ectx.drawImage(video, -espelho.width, 0, espelho.width, espelho.height);
+ ectx.restore();
+ try {
+ await hands.send({ image: espelho });
+ } catch (e) {
+ rodando = false;
+ if (stream) stream.getTracks().forEach(t => t.stop());
+ mostrarErro('Não foi possível rastrear a mão. Verifique sua conexão e tente novamente.');
+ return;
+ }
+ }
+ requestAnimationFrame(capturar);
+ }
+
+ async function iniciar() {
+ if (rodando || iniciando) return;
+ iniciando = true;
+ erro.textContent = '';
+ try {
+ if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+ throw new Error('A câmera exige HTTPS ou localhost.');
+ if (typeof Hands === 'undefined')
+ throw new Error('O modelo não carregou. Verifique sua conexão e recarregue a página.');
+ hands = new Hands({
+ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`
+ });
+ hands.setOptions({
+ maxNumHands: 2,
+ modelComplexity: 0,
+ minDetectionConfidence: 0.5,
+ minTrackingConfidence: 0.5
+ });
+ hands.onResults(receberResultado);
+ stream = await navigator.mediaDevices.getUserMedia({
+ video: { width: { ideal: 960 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+ audio: false
+ });
+ video.srcObject = stream;
+ await video.play();
+ espelho.width = video.videoWidth || 960;
+ espelho.height = video.videoHeight || 720;
+ rodando = true;
+ capturar();
+ } catch (e) {
+ if (stream) stream.getTracks().forEach(t => t.stop());
+ const mensagem = e.name === 'NotAllowedError'
+ ? 'Permita o acesso à câmera no navegador e tente novamente.'
+ : e.name === 'NotFoundError'
+ ? 'Nenhuma câmera foi encontrada.'
+ : (e.message || 'Não foi possível iniciar a câmera.');
+ mostrarErro(mensagem);
+ } finally {
+ iniciando = false;
+ }
+ }
+ iniciar();
+ })();
+ </script>
+</body>
+</html>
